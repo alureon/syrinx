@@ -21,5 +21,7 @@ features = [
     "libloaderapi",
     "tlhelp32",
     "winbase",
-    "winuser"
+    "winuser",
+    "synchapi",
+    "psapi"
 ]

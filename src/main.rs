@@ -12,6 +12,7 @@ use winapi::um::tlhelp32::{
 };
 use winapi::um::handleapi::CloseHandle;
 use std::ffi::CStr;
+use manual_map::{ManualMapper, ExecMethod};
 
 /// Command line arguments to this program
 #[derive(Parser, Debug)]
@@ -80,7 +81,11 @@ fn main() -> Result<()> {
     if let Ok(map) = FileMap::open(path) {
         let pe = PeFile::from_bytes(&map)?;
         println!("{:#X}", pe.optional_header().ImageBase);
-        manual_map::map_to_process(target_process_id, &pe, true)?;
+        let mut mapper = ManualMapper::from_proc_id(target_process_id)?;
+        mapper.set_exec_method(ExecMethod::IatHook);
+        mapper.map_module_pe(&pe).unwrap();
+    } else {
+        println!("Failed to open file");
     }
 
     Ok(())
