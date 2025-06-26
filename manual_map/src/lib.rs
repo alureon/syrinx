@@ -1,11 +1,11 @@
 use pelite::FileMap;
 use pelite::pe64::{Pe, PeFile, imports::Import, exports::Export};
-use winapi::shared::minwindef::{LPVOID, HMODULE, MAX_PATH};
+use winapi::shared::minwindef::LPVOID;
 use winapi::um::winnt::{
     HANDLE,
     PROCESS_ALL_ACCESS,
-    MEM_RESERVE,
-    MEM_COMMIT,
+    // MEM_RESERVE,
+    // MEM_COMMIT,
     PAGE_READWRITE,
     PAGE_EXECUTE_READWRITE,
     PAGE_READONLY,
@@ -19,7 +19,11 @@ use winapi::um::winnt::{
     PCONTEXT,
     CONTEXT_ALL,
     SECTION_ALL_ACCESS,
-    SEC_COMMIT
+    SEC_COMMIT,
+    TOKEN_PRIVILEGES,
+    SE_DEBUG_NAME,
+    SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES
 };
 use winapi::um::handleapi::{
     CloseHandle,
@@ -35,17 +39,17 @@ use winapi::um::processthreadsapi::{
     SetThreadContext,
     GetProcessId,
     GetCurrentProcess,
-    QueueUserAPC
+    OpenProcessToken,
 };
 use winapi::um::wow64apiset::IsWow64Process;
 use winapi::um::memoryapi::{
-    VirtualAllocEx,
+    // VirtualAllocEx,
     VirtualProtectEx,
     WriteProcessMemory,
     ReadProcessMemory
 };
 use winapi::um::errhandlingapi::GetLastError;
-use winapi::um::libloaderapi::{LoadLibraryA, GetProcAddress, GetModuleHandleA};
+use winapi::um::libloaderapi::{LoadLibraryA, GetProcAddress};
 use winapi::um::tlhelp32::{
     CreateToolhelp32Snapshot,
     Thread32First,
@@ -57,87 +61,46 @@ use winapi::um::tlhelp32::{
     Module32First,
     Module32Next
 };
-use winapi::um::winbase::{InitializeContext, CREATE_SUSPENDED};
+use winapi::um::winbase::{
+    InitializeContext,
+    CREATE_SUSPENDED,
+    LookupPrivilegeValueA,
+};
 use winapi::um::winuser::MAKEINTRESOURCEA;
 use winapi::um::synchapi::Sleep;
 use winapi::shared::ntdef::{
-    PHANDLE,
     ULONG,
     LARGE_INTEGER,
-    PLARGE_INTEGER,
-    POBJECT_ATTRIBUTES,
     NTSTATUS,
-    PVOID
+    PVOID,
+    TRUE,
+    FALSE,
+    LUID
 };
-use winapi::shared::basetsd::{
-    ULONG_PTR,
-    SIZE_T,
-    PSIZE_T
-};
-use winapi::um::psapi::{
-    EnumProcessModulesEx,
-    GetModuleFileNameExA,
-    LIST_MODULES_DEFAULT
-};
+use winapi::shared::basetsd::SIZE_T;
 use winapi::shared::ntstatus::STATUS_SUCCESS;
-use winapi::um::winnt::ACCESS_MASK;
+use winapi::um::securitybaseapi::AdjustTokenPrivileges;
 use thiserror::Error;
 use std::ffi::{CString, CStr};
 use std::path::{Path, PathBuf};
 use apiset::ApiSetNamespace;
 use log::*;
 use std::collections::HashMap;
-use std::rc::Rc;
-
-/// Inheritance status of the section (whether it should be mapped into child
-/// processes or not)
-#[repr(u32)]
-#[allow(non_camel_case_types)]
-enum SECTION_INHERIT {
-    ViewUnmap = 2
-}
-
-/// Type of thread information that we're interacting with through the function
-/// `NtSetInformationThread`
-#[repr(u32)]
-#[allow(non_camel_case_types)]
-enum THREADINFOCLASS {
-    ThreadHideFromDebugger = 0x11
-}
-
-// External NTDLL functions that aren't part of `winapi` crate
-#[link(name = "ntdll")]
-extern "system" {
-    fn ZwCreateSection(
-        SectionHandle: PHANDLE,
-        DesiredAccess: ACCESS_MASK,
-        ObjectAttributes: POBJECT_ATTRIBUTES,
-        MaximumSize: PLARGE_INTEGER,
-        SectionPageProtection: ULONG,
-        AllocationAttributes: ULONG,
-        FileHandle: HANDLE
-    ) -> NTSTATUS;
-
-    fn ZwMapViewOfSection(
-        SectionHandle: HANDLE,
-        ProcessHandle: HANDLE,
-        BaseAddress: *mut PVOID,
-        ZeroBits: ULONG_PTR,
-        CommitSize: SIZE_T,
-        SectionOffset: PLARGE_INTEGER,
-        ViewSize: PSIZE_T,
-        InheritDisposition: SECTION_INHERIT,
-        AllocationType: ULONG,
-        Win32Protect: ULONG
-    ) -> NTSTATUS;
-
-    fn ZwSetInformationThread(
-        ThreadHandle: HANDLE,
-        ThreadInformationClass: THREADINFOCLASS,
-        ThreadInformation: PVOID,
-        ThreadInformationLength: ULONG
-    ) -> NTSTATUS;
-}
+use ntapi::ntobapi::{
+    NtSetInformationObject,
+    OBJECT_HANDLE_FLAG_INFORMATION,
+    ObjectHandleFlagInformation
+};
+use ntapi::ntmmapi::{NtCreateSection, NtMapViewOfSection, ViewUnmap};
+use ntapi::ntpsapi::{
+    NtSetInformationThread,
+    NtSetInformationProcess,
+    ThreadHideFromDebugger,
+    ProcessInstrumentationCallback,
+    PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+};
+use ntapi::ntrtl::RtlAdjustPrivilege;
+use ntapi::ntseapi::SE_DEBUG_PRIVILEGE;
 
 extern {
     /// Size of the assembly stub `dll_main_trampoline`
@@ -174,7 +137,10 @@ pub enum ExecMethod {
 
     /// Hook a commonly used function via the IAT to redirect code flow to our
     /// module
-    IatHook
+    IatHook,
+
+    /// Use an instrumentation callback to acquire code execution
+    InstrumentationCallback
 }
 
 /// Error type for manual mapping PE files
@@ -222,11 +188,22 @@ pub enum ManualMapError {
     #[error("Failed injection with NTSTATUS: {0:#X}")]
     NtStatus(NTSTATUS),
 
+    #[error("failed, GetLastError: {0:#X}")]
+    WinError(u32),
+
     #[error("The specified module {0} was not found loaded in the process")]
     ModuleNotFound(String),
 
     #[error("VirtualProtect failed at addr {0:#X}")]
-    VirtualProtectFailed(u64)
+    VirtualProtectFailed(u64),
+
+    /// Due to restrictions with NtMapViewOfSection, the target binary to be 
+    /// mapped MUST have a section alignment that is aligned with the system
+    /// allocation granularity, which is 64K on most modern Windows sytems.
+    ///
+    /// This can be done by using the `/ALIGN:65536` linker flag
+    #[error("Binary must have section alignnment of 64K")]
+    InvalidSectionAlignment
 }
 
 /// Result type for manual mapping
@@ -265,6 +242,25 @@ impl ManualMapper {
 
     /// Create a new manual mapper with a given handle
     pub fn from_handle(handle: HANDLE) -> Result<Self> {
+        // Protect the process handle from being closed
+        let status = unsafe {
+            let mut handle_flag_info: OBJECT_HANDLE_FLAG_INFORMATION =
+                std::mem::zeroed();
+            handle_flag_info.Inherit = FALSE;
+            handle_flag_info.ProtectFromClose = TRUE;
+            NtSetInformationObject(
+                handle,
+                ObjectHandleFlagInformation,
+                &mut handle_flag_info
+                    as *mut OBJECT_HANDLE_FLAG_INFORMATION as *mut _,
+                std::mem::size_of::<OBJECT_HANDLE_FLAG_INFORMATION>() as u32
+            )
+        };
+
+        if status != STATUS_SUCCESS {
+            return Err(ManualMapError::NtStatus(status));
+        }
+
         // Check process is running under WOW64 (if it is, then the target is)
         // 32-bit, and that means we don't support mapping to it
         let mut wow64 = 0i32;
@@ -277,11 +273,103 @@ impl ManualMapper {
             return Err(ManualMapError::TargetNotSupported);
         }
 
+        Self::get_se_debug_privilege()?;
+
+        /*
+        let mut process_information =
+            PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION::default();
+
+        process_information.Version = 0;
+        process_information.Reserved = 0;
+        process_information.Callback = 0 as *mut _;
+
+        let status = unsafe {
+            NtSetInformationProcess(
+                handle,
+                ProcessInstrumentationCallback,
+                &mut process_information
+                    as *mut PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                    as *mut _,
+                std::mem::size_of::<
+                    PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                >() as u32
+            )
+        };
+
+        if status != STATUS_SUCCESS {
+            return Err(ManualMapError::NtStatus(status));
+        }
+        */
+
         Ok(Self {
             mapped_modules: HashMap::new(),
             handle,
             exec_method: ExecMethod::CreateRemoteThread,
         })
+    }
+
+    /// Attempt to get `SeDebugPrivilege` for the current process
+    fn get_se_debug_privilege() -> Result<()> {
+        unsafe {
+            /*
+            let mut token: HANDLE = INVALID_HANDLE_VALUE;
+            let result = OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES,
+                &mut token
+            );
+            println!("OpenProcessToken");
+            if result == 0 {
+                let last_error = GetLastError();
+                return Err(ManualMapError::WinError(last_error));
+            }
+
+            let mut luid: LUID = std::mem::zeroed();
+            let result = LookupPrivilegeValueA(
+                std::ptr::null(),
+                b"SeDebugPrivilege\0".as_ptr() as *const i8,
+                &mut luid
+            );
+            println!("LookupPrivilegeValueA");
+            if result == 0 {
+                let last_error = GetLastError();
+                return Err(ManualMapError::WinError(last_error));
+            }
+
+            let mut token_privileges: TOKEN_PRIVILEGES = std::mem::zeroed();
+            token_privileges.PrivilegeCount = 1;
+            token_privileges.Privileges[0].Luid = luid;
+            token_privileges.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+
+            let result = AdjustTokenPrivileges(
+                token,
+                0,
+                &mut token_privileges,
+                std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            );
+            println!("AdjustTokenPrivileges");
+            if result == 0 {
+                let last_error = GetLastError();
+                return Err(ManualMapError::WinError(last_error));
+            }
+            */
+
+            let mut se_debug_was_enabled = FALSE;
+            let status = RtlAdjustPrivilege(
+                SE_DEBUG_PRIVILEGE as u32,
+                TRUE,
+                FALSE,
+                &mut se_debug_was_enabled
+            );
+
+            if status != STATUS_SUCCESS {
+                return Err(ManualMapError::NtStatus(status));
+            }
+        }
+
+        Ok(())
     }
 
     /// Set whether the manual mapper should use thread hijacking or not
@@ -296,6 +384,7 @@ impl ManualMapper {
     /// hooking something like ntdll, user32, we can just pull the address
     /// from our local process since its mapped in the same place in all 
     /// processes
+    #[allow(unused)]
     fn hook_iat(
         &self,
         hook_addr: u64,
@@ -322,9 +411,26 @@ impl ManualMapper {
         Ok(())
     }
 
+    /// Read an image in from the attached process, so we can parse it
+    #[allow(unused)]
+    fn read_image(&self, base: u64) -> Result<Vec<u8>> {
+        let mut magic = [0u8; 2];
+        self.read_mem(base, &mut magic)?;
+
+        if magic == [0x4D, 0x5A] {
+        }
+
+        let mut pe_header_off = [0u8; 4];
+        self.read_mem(base + 0x3C, &mut pe_header_off)?;
+        let _pe_header = u32::from_le_bytes(pe_header_off);
+        unimplemented!()
+    }
+
+    /// Hook the IAT function TranslateMessage
     fn hook_translate_message(
         &self,
-        trampoline_addr: u64,
+        local_trampoline_addr: u64,
+        target_trampoline_addr: u64,
         entry_point: u64
     ) -> Result<()> {
         // Get address of the TranslateMessage IAT
@@ -343,6 +449,7 @@ impl ManualMapper {
                u64::from_le_bytes(orig_fn_addr_bytes.clone()));
 
         // Write relevant values into the trampoline shellcode
+        /*
         self.write_mem(
             unsafe { trampoline_addr + IAT_ADDR_OFFSET },
             &iat_fn_ptr_addr.to_le_bytes()
@@ -360,6 +467,30 @@ impl ManualMapper {
             &entry_point.to_le_bytes()
         )?;
         trace!("Wrote DLL entry point address to shellcode");
+        */
+        // NOTE: `DLL_MAIN_TRAMPOLINE_SIZE` must always be correct!
+        // We should probably do this a better way
+        unsafe {
+            let local_trampoline = std::slice::from_raw_parts_mut(
+                local_trampoline_addr as *mut u8,
+                DLL_MAIN_TRAMPOLINE_SIZE as usize
+            );
+
+            let offset = IAT_ADDR_OFFSET as usize;
+            local_trampoline[offset..offset+8]
+                .copy_from_slice(&iat_fn_ptr_addr.to_le_bytes());
+            trace!("Wrote IAT function address to trampoline shellcode");
+
+            let offset = ORIG_TRANSLATE_MESSAGE_ADDR_OFFSET as usize;
+            local_trampoline[offset..offset+8]
+                .copy_from_slice(&orig_fn_addr_bytes);
+            trace!("Wrote original function address to shellcode");
+
+            let offset = DLL_ENTRY_POINT_OFFSET as usize;
+            local_trampoline[offset..offset+8]
+                .copy_from_slice(&entry_point.to_le_bytes());
+            trace!("Wrote DLL entry point address to shellcode");
+        }
 
         // Finally, we can actually patch the IAT to point to our desired
         // hook (I hope)
@@ -380,20 +511,23 @@ impl ManualMapper {
                     iat_fn_ptr_addr));
         }
 
-        let trampoline_addr_bytes = trampoline_addr.to_le_bytes();
+        let trampoline_addr_bytes = target_trampoline_addr.to_le_bytes();
         self.write_mem(iat_fn_ptr_addr, &trampoline_addr_bytes)?;
         trace!("Overwrote IAT function pointer address with shellcode");
 
         // Monitor for completion so we can fix protections
         loop {
-            let mut has_unhooked_buf = [0u8];
+            let mut iat_buf = [0u8; 8];
 
             self.read_mem(
-                unsafe { trampoline_addr + HAS_UNHOOKED_OFFSET },
-                &mut has_unhooked_buf
+                iat_fn_ptr_addr,
+                &mut iat_buf
             )?;
 
-            if has_unhooked_buf[0] != 0 {
+            // If the shellcode restored the bytes, we can go ahead and fix
+            // the protections! This saves us from using a flag and needing to
+            // have our trampoline be writable.
+            if iat_buf[..] == orig_fn_addr_bytes {
                 break;
             }
         }
@@ -435,7 +569,6 @@ impl ManualMapper {
                 break;
             }
 
-            let mod_name_len = mod_name.bytes().len();
             let mod_entry_name =
                 unsafe { CStr::from_ptr(module_entry.szModule.as_ptr()) };
             trace!("{} == {}", mod_name, mod_entry_name.to_str().unwrap());
@@ -550,6 +683,7 @@ impl ManualMapper {
     pub fn map_module_pe(&mut self, pe: &PeFile) -> Result<usize> {
         // Allocate some memory in the target process, try to get it at the
         // program's requested base address
+        // NOTE: Not sure why we commented this out?
         /*
         let mut allocation = unsafe {
             VirtualAllocEx(
@@ -588,7 +722,12 @@ impl ManualMapper {
         trace!("Allocated memory for image at {:#X}", allocation as usize);
         */
 
-        let mut allocation = pe.optional_header().ImageBase as PVOID;
+        // Validate the PE section alignment to ensure it's aligned 64K
+        if pe.optional_header().SectionAlignment & 0xffff != 0 {
+            return Err(ManualMapError::InvalidSectionAlignment);
+        }
+
+        let allocation = pe.optional_header().ImageBase as PVOID;
 
         let mut image = vec![0u8; pe.optional_header().SizeOfImage as usize];
 
@@ -601,6 +740,7 @@ impl ManualMapper {
                 section_header.VirtualSize as usize,
                 section_header.SizeOfRawData as usize
             );
+            // let size = section_header.VirtualSize as usize;
             let virt_addr = section_header.VirtualAddress as usize;
             trace!("Image length: {}", image.len());
             trace!("Virt addr: {:#X}", virt_addr);
@@ -608,6 +748,7 @@ impl ManualMapper {
             trace!("Length: {}", (virt_addr+size)-virt_addr);
             trace!("Real data size: {}", real_data.len());
             trace!("Size: {}", size);
+            // assert!(real_data.len() <= size);
             image[virt_addr..virt_addr+size]
                 .copy_from_slice(&real_data[..size]);
         }
@@ -637,9 +778,9 @@ impl ManualMapper {
         // Fix up imports
         self.resolve_imports(pe, &mut image)?;
 
+        /*
         // Write the image into the target process
         let mut bytes_written: usize = 0;
-        /*
         let result = unsafe {
             WriteProcessMemory(
                 self.handle,
@@ -654,13 +795,57 @@ impl ManualMapper {
             return Err(ManualMapError::WriteFailed);
         }
         */
+        /*
         trace!("Mapping section at {:#X} now", allocation as u64);
         let mapped_addr = create_and_map_section(
             self.handle,
             &image,
-            Some(allocation as u64)
+            Some(allocation as u64),
+            PAGE_EXECUTE_READ,
         )?;
         trace!("Mapped section at {:#X}", mapped_addr as u64);
+        */
+
+        // Instead of mapping the entire image, we map each PE section in
+        // as a mapped section individually, this means we can ovoid having
+        // any RWX memory mapped in at any given time
+        for section_header in pe.section_headers().image() {
+            // Create section permissions
+            let characteristics = section_header.Characteristics;
+            let read = characteristics & IMAGE_SCN_MEM_READ != 0;
+            let write = characteristics & IMAGE_SCN_MEM_WRITE != 0;
+            let execute = characteristics & IMAGE_SCN_MEM_EXECUTE != 0;
+
+            let protection = match (read, write, execute) {
+                // (true, true, true) => PAGE_EXECUTE_READWRITE,
+                (true, true, true) => panic!("RWX section not allowed!"),
+                (true, false, false) => PAGE_READONLY,
+                (true, false, true) => PAGE_EXECUTE_READ,
+                (false, false, false) => PAGE_NOACCESS,
+                (true, true, false) => PAGE_READWRITE,
+                _ => unimplemented!()
+            };
+
+            /*
+            let section_size = std::cmp::min(
+                section_header.VirtualSize as usize,
+                section_header.SizeOfRawData as usize
+            );
+            */
+            let section_size = section_header.VirtualSize as usize;
+            let virt_addr = section_header.VirtualAddress as usize;
+
+            // Grab the actual data for this section
+            trace!("Attempting to map section at {:#X} ({})",
+                   (allocation as usize + virt_addr), section_size);
+            let mapped_addr = create_and_map_section(
+                self.handle,
+                &image[virt_addr..virt_addr+section_size],
+                Some((allocation as usize + virt_addr) as u64),
+                protection
+            )?;
+            trace!("Mapped section at {:#X}", mapped_addr.1 as u64);
+        }
 
         // After writing the buffer into the target process, we'll fix up the
         // permissions for the sections accordingly
@@ -742,14 +927,26 @@ impl ManualMapper {
         trace!("Allocated memory for trampoline at {:#X}",
                  trampoline_addr as usize);
         */
-        let trampoline_addr = create_and_map_section(
-            self.handle,
-            dll_main_trampoline_mem,
-            None
-        )?;
-        trace!("Wrote trampoline at {:p}", trampoline_addr);
-        // println!("Sleepin'");
-        // unsafe { Sleep(30000); }
+
+        // Now, since we can't have any RWX memory, we have to separate the
+        // DllMain trampoline into two regions -- the executable part, and
+        // the writable part
+
+        let (local_trampoline_addr, target_trampoline_addr) =
+            create_and_map_section(
+                self.handle,
+                dll_main_trampoline_mem,
+                None,
+                PAGE_EXECUTE_READ
+                // PAGE_EXECUTE_READWRITE
+            )?;
+        trace!("Wrote trampoline at {:p}", target_trampoline_addr);
+
+        /*
+        trace!("Sleeping for 60s...");
+        unsafe { Sleep(60000); }
+        trace!("Slept for 60s...");
+        */
 
         /*
         let mut bytes_written: usize = 0;
@@ -818,10 +1015,12 @@ impl ManualMapper {
 
         type ThreadEntry = extern "system" fn(LPVOID) -> u32;
 
-        println!("WTF");
         trace!("WADF");
 
         trace!("Module entry is at: {:#X}", entry_point);
+
+        // NOTE: TEMP RETURN
+        // return Ok(allocation as usize);
 
         // NOTE: There are some potential issues with DLL hijacking if we're
         // mapping something that has imports from foreign DLLs, since we'll
@@ -832,7 +1031,7 @@ impl ManualMapper {
                 println!("Calling CRT");
                 let mut thread_id = 0u32;
                 let entry = unsafe {
-                    *(&trampoline_addr as *const _ as *const ThreadEntry)
+                    *(&target_trampoline_addr as *const _ as *const ThreadEntry)
                 };
                 let result = unsafe {
                     CreateRemoteThread(
@@ -862,20 +1061,55 @@ impl ManualMapper {
                 let target_proc_id = unsafe { GetProcessId(self.handle) };
                 hijack_thread(
                     target_proc_id,
-                    trampoline_addr as u64,
+                    target_trampoline_addr as u64,
                     Some(entry_point as u64)
                 )?;
             }
             ExecMethod::IatHook => {
                 trace!("Attempting to hook NtUserTranslateMessage");
                 self.hook_translate_message(
-                    trampoline_addr as u64,
+                    local_trampoline_addr as u64,
+                    target_trampoline_addr as u64,
                     entry_point as u64
                 )?;
+            }
+            ExecMethod::InstrumentationCallback => {
+                trace!("Attempting to gain code execution via an \
+                        instrumentation callback");
             }
         }
 
         Ok(allocation as usize)
+    }
+
+    /// Set an instrumentation callback for the attached process
+    #[allow(unused)]
+    fn set_instrumentation_callback(&self, address: u64) -> Result<()> {
+        let mut process_information =
+            PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION::default();
+
+        process_information.Version = 0;
+        process_information.Reserved = 0;
+        process_information.Callback = address as *mut _;
+
+        let status = unsafe {
+            NtSetInformationProcess(
+                self.handle,
+                ProcessInstrumentationCallback,
+                &mut process_information
+                    as *mut PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                    as *mut _,
+                std::mem::size_of::<
+                    PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
+                >() as u32
+            )
+        };
+
+        if status != STATUS_SUCCESS {
+            return Err(ManualMapError::NtStatus(status));
+        }
+
+        Ok(())
     }
 
     /// Helper function for calling [`apiset::ApiSetNamespace::resolve_to_host`]
@@ -1152,8 +1386,6 @@ fn hijack_thread(
     te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
     let mut result = unsafe { Thread32First(snapshot, &mut te) };
 
-    let mut ctr = 0;
-
     let mut thread_ids = Vec::new();
 
     loop {
@@ -1163,19 +1395,13 @@ fn hijack_thread(
         }
 
         if te.th32OwnerProcessID == proc_id {
-            /*
-            ctr += 1;
-            if ctr > 3 {
-                println!("counter gr8r than 3");
-                break;
-            }
-            */
             thread_ids.push(te.th32ThreadID);
         }
 
         result = unsafe { Thread32Next(snapshot, &mut te) };
     }
 
+    #[allow(unused)]
     fn for_all_threads<F: Fn(HANDLE)>(threads: &Vec<u32>, cb: F) {
         for tid in threads {
             let hnd = unsafe { OpenThread(THREAD_ALL_ACCESS, 0, *tid) };
@@ -1210,21 +1436,21 @@ fn hijack_thread(
         panic!("Could not get thread");
     }
 
-    /*
-    // Hide thread from debugger, if this will do anything idk
-    let status = unsafe {
-        ZwSetInformationThread(
-            thread,
-            THREADINFOCLASS::ThreadHideFromDebugger,
-            std::ptr::null_mut(),
-            0
-        )
-    };
+    if false {
+        // Hide thread from debugger, if this will do anything idk
+        let status = unsafe {
+            NtSetInformationThread(
+                thread,
+                ThreadHideFromDebugger,
+                std::ptr::null_mut(),
+                0
+            )
+        };
 
-    if status != STATUS_SUCCESS {
-        panic!("Could not set ThreadHideFromDebugger");
+        if status != STATUS_SUCCESS {
+            panic!("Could not set ThreadHideFromDebugger");
+        }
     }
-    */
 
     // Hijack it
     let mut context_length: u32 = 0;
@@ -1334,15 +1560,16 @@ fn hijack_thread(
 fn create_and_map_section(
     target_process: HANDLE,
     data: &[u8],
-    base_addr: Option<u64>
-) -> Result<PVOID> {
+    base_addr: Option<u64>,
+    permissions: u32
+) -> Result<(PVOID, PVOID)> {
     // First, we'll actually create the section
     let mut section_max_size: LARGE_INTEGER = unsafe { std::mem::zeroed() };
     unsafe { *section_max_size.QuadPart_mut() = data.len() as i64; }
 
     let mut section_handle: HANDLE = std::ptr::null_mut();
     let status = unsafe {
-        ZwCreateSection(
+        NtCreateSection(
             &mut section_handle,
             SECTION_ALL_ACCESS,
             std::ptr::null_mut(),
@@ -1361,19 +1588,19 @@ fn create_and_map_section(
 
     // Next, we'll map it locally into our process so we're able to set its
     // contents
-    let mut base_address: PVOID = std::ptr::null_mut();
+    let mut local_base_address: PVOID = std::ptr::null_mut();
     let mut section_offset: LARGE_INTEGER = unsafe { std::mem::zeroed() };
     let mut view_size: SIZE_T = 0;
     let status = unsafe {
-        ZwMapViewOfSection(
+        NtMapViewOfSection(
             section_handle,
             GetCurrentProcess(),
-            &mut base_address,
+            &mut local_base_address,
             0,
             data.len(),
             &mut section_offset,
             &mut view_size,
-            SECTION_INHERIT::ViewUnmap,
+            ViewUnmap,
             0,
             PAGE_READWRITE
         )
@@ -1386,7 +1613,7 @@ fn create_and_map_section(
     // Write memory to it
     let memory = unsafe {
         std::slice::from_raw_parts_mut(
-            base_address as *mut u8,
+            local_base_address as *mut u8,
             data.len()
         )
     };
@@ -1400,7 +1627,7 @@ fn create_and_map_section(
     trace!("Mapping section into target process....");
 
     // Finally, we'll map the section into the target process
-    let mut base_address: PVOID = if let Some(base) = base_addr {
+    let mut target_base_address: PVOID = if let Some(base) = base_addr {
         base as PVOID
     } else {
         std::ptr::null_mut()
@@ -1409,25 +1636,28 @@ fn create_and_map_section(
     let mut section_offset: LARGE_INTEGER = unsafe { std::mem::zeroed() };
     let mut view_size: SIZE_T = 0;
     let status = unsafe {
-        ZwMapViewOfSection(
+        NtMapViewOfSection(
             section_handle,
             target_process,
-            &mut base_address,
+            &mut target_base_address,
             0,
             data.len(),
             &mut section_offset,
             &mut view_size,
-            SECTION_INHERIT::ViewUnmap,
-            SEC_NO_CHANGE,
-            PAGE_EXECUTE_READWRITE
+            ViewUnmap,
+            // SEC_NO_CHANGE,
+            0,
+            permissions
         )
     };
+    trace!("Mapped w/ view size: {}, offset: {}", view_size,
+           unsafe { section_offset.QuadPart() });
 
     if status != STATUS_SUCCESS {
         return Err(ManualMapError::NtStatus(status));
     }
 
-    Ok(base_address)
+    Ok((local_base_address, target_base_address))
 }
 
 // This defines the trampoline which will be injected into the target to allow
@@ -1470,6 +1700,8 @@ DLL_MAIN_TRAMPOLINE_SIZE:
 std::arch::global_asm!("
 .globl dll_main_trampoline
 dll_main_trampoline:
+// jmp dll_main_trampoline
+// jmp [rip+ORIG_TRANSLATE_MESSAGE_ADDR]
 // Backup regs
 push rsp
 push rax
@@ -1489,17 +1721,20 @@ push r14
 push r15
 pushfq
 
-// Fix patch (unhook the IAT)
+// Fix patch (unhook the IAT), we want to do this as soon as possible!
 mov rax, [rip+IAT_ADDR]
 mov r9, [rip+ORIG_TRANSLATE_MESSAGE_ADDR]
 mov [rax], r9
 
 // This lets the injector know it can fix the page permissions for the IAT
 // that we just unhooked
-mov byte ptr [rip+HAS_UNHOOKED], 1
+// mov byte ptr [rip+HAS_UNHOOKED], 1
 
 // Adjust the stack
 sub rsp, 0x4d0
+
+// Align the stack
+and rsp, ~0xf
 
 // Call the DllMain for our mapped module
 mov rax, [rip+DLL_ENTRY_POINT]

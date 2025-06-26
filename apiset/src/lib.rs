@@ -1,4 +1,3 @@
-#![feature(pointer_byte_offsets)]
 use std::arch::asm;
 use windows::Win32::System::Threading::PEB;
 use std::ffi::OsString;

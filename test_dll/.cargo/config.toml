@@ -1,2 +1,2 @@
 [build]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-args=/align:65536"]

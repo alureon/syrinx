@@ -83,6 +83,8 @@ fn main() -> Result<()> {
         println!("{:#X}", pe.optional_header().ImageBase);
         let mut mapper = ManualMapper::from_proc_id(target_process_id)?;
         mapper.set_exec_method(ExecMethod::IatHook);
+        // mapper.set_exec_method(ExecMethod::HijackThread); //
+        // mapper.set_exec_method(ExecMethod::CreateRemoteThread);
         mapper.map_module_pe(&pe).unwrap();
     } else {
         println!("Failed to open file");

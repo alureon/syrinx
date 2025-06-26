@@ -1,6 +1,7 @@
 use winapi::um::winuser::{MessageBoxA, MB_OK};
 use winapi::um::winnt::DLL_PROCESS_ATTACH;
 use winapi::shared::minwindef::{HINSTANCE, LPVOID, DWORD};
+use winapi::um::debugapi::OutputDebugStringA;
 use std::ffi::CString;
 
 #[allow(non_snake_case)]
@@ -19,6 +20,7 @@ unsafe extern "system" fn DllMain(
             message.as_ptr(),
             MB_OK
         );
+        // OutputDebugStringA(message.as_ptr());
     }
     1
 }
